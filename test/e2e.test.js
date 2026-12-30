@@ -168,3 +168,11 @@ test("cli mcp stdio: initialize, tools/list, tools/call check", () => {
   );
   assert.match(replies[2].result.content[0].text, /"verdict": "PASS"/);
 });
+
+test("cli check on an empty tree is REVIEW exit 1, never PASS", () => {
+  const dir = tree({});
+  const result = run(["check", "--root", dir]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /REVIEW/);
+  assert.match(result.stdout, /no definition items found/);
+});

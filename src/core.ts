@@ -43,6 +43,7 @@ export interface Item {
   sensitiveAssets: string[]; // hint labels only, never values
   images: string[];
   floatingImages: string[];
+  parseIssues: string[]; // unsupported constructs, never silent skips
 }
 
 export interface Finding {
@@ -65,6 +66,7 @@ export interface ScanResult {
   root: string;
   items: Item[];
   unparseable: { file: string; reason: string }[];
+  unsupported: { file: string; reason: string }[];
   filesScanned: number;
 }
 
@@ -88,7 +90,7 @@ export interface CheckResult {
   scan: ScanResult;
 }
 
-const PROD_TOKENS = new Set(["prod", "production", "live"]);
+const PROD_TOKENS = new Set(["prod", "production", "live", "prd"]);
 const NONPROD_TOKENS = new Set([
   "test",
   "testing",
@@ -98,7 +100,27 @@ const NONPROD_TOKENS = new Set([
   "qa",
   "sandbox",
   "preview",
+  "nonprod",
+  "preprod",
+  "uat",
+  "sit",
+  "int",
+  "integration",
+  "demo",
+  "beta",
+  "canary",
 ]);
+
+// Numbered variants count too: prod2 / prd1 are prod, nonprod2 is not.
+function tokenClass(token: string): EnvClass | null {
+  if (NONPROD_TOKENS.has(token) || /^(nonprod|preprod)\d*$/.test(token)) {
+    return "non-prod";
+  }
+  if (PROD_TOKENS.has(token) || /^(prod|production|prd)\d+$/.test(token)) {
+    return "prod";
+  }
+  return null;
+}
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -131,8 +153,10 @@ const IGNORED_HOSTS = new Set([
   "localhost",
 ]);
 
+// pass/pwd count only as whole key tokens (DB_PASS, MYSQL_PWD), so a key
+// like DB_PASSAGE is not a credential.
 const SECRET_KEY =
-  /(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|auth[_-]?key|signing[_-]?key)/i;
+  /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|auth[_-]?key|signing[_-]?key|(?:^|[_-])(?:pass|pwd)(?:[_-]|$))/i;
 
 export function fingerprint(value: string): string {
   const hex = crypto.createHash("sha256").update(value, "utf8").digest("hex");
@@ -140,10 +164,14 @@ export function fingerprint(value: string): string {
 }
 
 function tokensOf(text: string): string[] {
-  return text
+  // "non-prod" / "non prod" / "pre-prod" are single non-prod markers.
+  // Splitting them naively would leave a bare "prod" token and classify
+  // a non-prod environment as prod, the worst possible direction.
+  const normalized = text
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length > 0);
+    .replace(/\bnon[-_\s]+prod(uction)?\b/g, "nonprod")
+    .replace(/\bpre[-_\s]+prod(uction)?\b/g, "preprod");
+  return normalized.split(/[^a-z0-9]+/).filter((t) => t.length > 0);
 }
 
 export function classify(
@@ -154,10 +182,11 @@ export function classify(
   let prod = false;
   let nonProd = false;
   for (const token of tokensOf(nameAndPath)) {
-    if (PROD_TOKENS.has(token)) {
+    const cls = tokenClass(token);
+    if (cls === "prod") {
       prod = true;
       evidence.push(`token "${token}" in name/path`);
-    } else if (NONPROD_TOKENS.has(token)) {
+    } else if (cls === "non-prod") {
       nonProd = true;
       evidence.push(`token "${token}" in name/path`);
     }
@@ -165,10 +194,11 @@ export function classify(
   for (const extra of extraEvidence) {
     const value = extra.split(":").slice(1).join(":").trim().toLowerCase();
     for (const token of tokensOf(value)) {
-      if (PROD_TOKENS.has(token)) {
+      const cls = tokenClass(token);
+      if (cls === "prod") {
         prod = true;
         evidence.push(extra);
-      } else if (NONPROD_TOKENS.has(token)) {
+      } else if (cls === "non-prod") {
         nonProd = true;
         evidence.push(extra);
       }
@@ -223,19 +253,74 @@ interface Extracted {
   privileged: boolean;
   sensitiveAssets: Set<string>;
   images: string[];
+  parseIssues: string[];
 }
 
-function addEndpoint(set: Set<string>, hostRaw: string): void {
-  const host = hostRaw.toLowerCase().replace(/\.$/, "");
-  if (!host || IGNORED_HOSTS.has(host)) return;
+const HOST_KEY = /(host|endpoint|addr|address|url|uri|dsn|broker|cluster)/i;
+const NOT_HOST_VALUES = new Set([
+  "true",
+  "false",
+  "yes",
+  "no",
+  "host",
+  "none",
+  "null",
+  "bridge",
+  "default",
+]);
+
+function addEndpoint(
+  set: Set<string>,
+  hostRaw: string,
+  options?: { allowSingleLabel?: boolean },
+): void {
+  // FQDN trailing dots and underscores in labels are the same host.
+  const host = hostRaw.toLowerCase().replace(/^\.+/, "").replace(/\.+$/, "");
+  if (!host || IGNORED_HOSTS.has(host) || NOT_HOST_VALUES.has(host)) return;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     if (host === "0.0.0.0" || host === "127.0.0.1") return;
     set.add(host);
     return;
   }
-  if (!host.includes(".")) return;
-  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return;
+  if (!/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(host)) return;
+  // A single label (short Kubernetes service DNS, e.g. db-prod) counts
+  // only when it came from an explicit host/endpoint key or a URL, where
+  // the intent is unambiguous.
+  if (!host.includes(".") && !options?.allowSingleLabel) return;
   set.add(host);
+}
+
+// Split a YAML flow body on top-level commas, respecting quotes and
+// nested flow collections.
+function splitFlow(inner: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let current = "";
+  for (const ch of inner) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+      current += ch;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      current += ch;
+    } else if (ch === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current);
+  return parts;
 }
 
 function extract(text: string): Extracted {
@@ -245,6 +330,7 @@ function extract(text: string): Extracted {
   const publicExposure: string[] = [];
   const sensitiveAssets = new Set<string>();
   const images: string[] = [];
+  const parseIssues = new Set<string>();
   let hostNetwork = false;
   let privileged = false;
 
@@ -257,6 +343,125 @@ function extract(text: string): Extracted {
     credentials.push({ key, fingerprint: fp, plaintext: true });
   };
 
+  const addIssue = (issue: string) => parseIssues.add(issue);
+
+  const recordPortSpec = (specRaw: string) => {
+    const spec = cleanValue(specRaw);
+    // Long-syntax entries (target:, published:, host_ip:) are handled by
+    // their own keys; a bare spec starts with a digit, dot or bracket.
+    if (!spec || /^[A-Za-z]/.test(spec)) return;
+    if (spec.startsWith("[::1]:") || spec.startsWith("127.0.0.1:")) return;
+    const bare = spec.replace(/\/(tcp|udp|sctp)$/i, "");
+    if (/^\d+$/.test(bare) || /^\d+-\d+$/.test(bare)) {
+      // A single container port still publishes on an ephemeral host
+      // port on all interfaces: that is public exposure.
+      publicExposure.push(`published port ${bare} (ephemeral host port)`);
+      return;
+    }
+    const parts = bare.split(":");
+    if (parts.length >= 2) {
+      const bind = parts.length >= 3 ? (parts[0] ?? "") : "";
+      if (bind === "127.0.0.1" || bind === "::1") return;
+      publicExposure.push(`published port ${bare}`);
+    }
+  };
+
+  const processKv = (key: string, rawValue: string, depth = 0): void => {
+    let value = cleanValue(rawValue);
+    const keyLower = key.toLowerCase();
+
+    // YAML anchor: the real value sits right after the anchor name.
+    const anchor = value.match(/^&[A-Za-z0-9_-]+\s+(.+)$/s);
+    if (anchor?.[1]) value = cleanValue(anchor[1]);
+    if (/^\*[A-Za-z0-9_-]+$/.test(value)) {
+      if (SECRET_KEY.test(key) || HOST_KEY.test(key)) {
+        addIssue(
+          `alias value for ${key} is not evaluated; inline the value or verify manually`,
+        );
+      }
+      return;
+    }
+
+    // Flow mapping: environment: {DATABASE_HOST: db.prod.internal, ...}
+    if (value.startsWith("{") && value.endsWith("}")) {
+      const inner = value.slice(1, -1).trim();
+      if (!inner) return;
+      let parsed = 0;
+      for (const entry of splitFlow(inner)) {
+        const m = entry.match(/^\s*"?([A-Za-z0-9_.\-/]+)"?\s*[:=]\s*(.+)$/s);
+        if (m?.[1] && m[2] && depth < 4) {
+          processKv(m[1], m[2], depth + 1);
+          parsed++;
+        }
+      }
+      if (parsed === 0) {
+        addIssue(`flow mapping for ${key} could not be parsed; verify manually`);
+      }
+      return;
+    }
+
+    // Flow sequence: environment: ["DB_PASSWORD=...", ...], ports: ["8080"]
+    if (value.startsWith("[") && value.endsWith("]")) {
+      const inner = value.slice(1, -1).trim();
+      if (!inner) return;
+      for (const entry of splitFlow(inner)) {
+        const e = cleanValue(entry);
+        if (keyLower === "ports") {
+          recordPortSpec(e);
+          continue;
+        }
+        const m = e.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s);
+        if (m?.[1] && depth < 4) processKv(m[1], m[2] ?? "", depth + 1);
+        else if (e.startsWith("{") && depth < 4) processKv(key, e, depth + 1);
+      }
+      return;
+    }
+
+    if (/^[|>][+-]?\d*$/.test(value)) {
+      // A block-scalar header with no readable body (flow context).
+      // Never fingerprint the header character itself.
+      addIssue(`block scalar value for ${key} could not be read; verify manually`);
+      return;
+    }
+
+    if (SECRET_KEY.test(key) && value && !/^(true|false)$/i.test(value)) {
+      // A secret-like key whose value is itself a URL was handled by the
+      // URL scan; fingerprint the whole value only when it is not a URL.
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) pushCred(key, value);
+    }
+
+    if (HOST_KEY.test(key) && keyLower !== "hostnetwork" && keyLower !== "hostport") {
+      const firstLine = (value.split("\n")[0] ?? "").trim();
+      const hostMatch = firstLine.match(
+        /^([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?)(?::\d+)?(?:\/.*)?$/,
+      );
+      if (hostMatch?.[1]) addEndpoint(endpoints, hostMatch[1], { allowSingleLabel: true });
+      const ipMatch = firstLine.match(/^(\d+\.\d+\.\d+\.\d+)(?::\d+)?$/);
+      if (ipMatch?.[1]) addEndpoint(endpoints, ipMatch[1]);
+    }
+
+    if (keyLower === "image" && value) images.push(value);
+    if (keyLower === "network_mode" && value.toLowerCase() === "host") hostNetwork = true;
+    if (keyLower === "hostnetwork" && value.toLowerCase() === "true") hostNetwork = true;
+    if (keyLower === "privileged" && value.toLowerCase() === "true") privileged = true;
+    if (keyLower === "type" && /^(loadbalancer|nodeport)$/i.test(value)) {
+      publicExposure.push(`kubernetes service type ${value}`);
+    }
+    if (keyLower === "hostport" && /^\d+$/.test(value)) {
+      publicExposure.push(`hostPort ${value}`);
+    }
+    if (/0\.0\.0\.0\/0/.test(value)) {
+      publicExposure.push("ingress open to 0.0.0.0/0");
+    }
+    if (
+      /^(public|publicly_accessible|public_access)$/i.test(key) &&
+      value.toLowerCase() === "true"
+    ) {
+      publicExposure.push(`${key} = true`);
+    }
+    if (keyLower === "ports" && value) recordPortSpec(value);
+  };
+
   const lines = text.split("\n");
   let inPorts = false;
   let portsIndent = -1;
@@ -265,15 +470,15 @@ function extract(text: string): Extracted {
   //     value: ...
   let pendingEnvName: string | null = null;
 
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\r$/, "");
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = (lines[idx] ?? "").replace(/\r$/, "");
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
     const indent = line.length - line.trimStart().length;
 
     // URLs anywhere: endpoint host + optional embedded credential.
     for (const match of line.matchAll(
-      /([a-z][a-z0-9+.-]*):\/\/([^/@\s"']+@)?([a-zA-Z0-9.-]+)(?::\d+)?/g,
+      /([a-z][a-z0-9+.-]*):\/\/([^/@\s"']+@)?([a-zA-Z0-9._-]+)(?::\d+)?/g,
     )) {
       const scheme = (match[1] ?? "").toLowerCase();
       const userinfo = match[2] ?? "";
@@ -282,7 +487,7 @@ function extract(text: string): Extracted {
         sensitiveAssets.add("object-storage bucket reference");
         continue;
       }
-      addEndpoint(endpoints, host);
+      addEndpoint(endpoints, host, { allowSingleLabel: true });
       if (userinfo.includes(":")) {
         const password = userinfo.slice(userinfo.indexOf(":") + 1).replace(/@$/, "");
         if (password) {
@@ -297,61 +502,76 @@ function extract(text: string): Extracted {
       }
     }
 
-    // Key/value pairs: YAML "key: value", env "KEY=value", tf 'key = "value"'.
+    if (/^<<\s*:/.test(trimmed)) {
+      addIssue(
+        "YAML merge key (<<) is not evaluated; inline the merged values or verify manually",
+      );
+    }
+
+    // Key/value pairs: YAML "key: value", env "KEY=value" (optionally
+    // "export KEY=value"), tf 'key = "value"'.
+    const probe = trimmed.replace(/^(-\s*)?export\s+/, "$1");
     const kv =
-      trimmed.match(/^-?\s*"?([A-Za-z0-9_.\-/]+)"?\s*[:=]\s*(.+)$/) ??
-      trimmed.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
+      probe.match(/^-?\s*"?([A-Za-z0-9_.\-/]+)"?\s*[:=]\s*(.+)$/) ??
+      probe.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
     if (kv) {
       const key = kv[1] ?? "";
-      const value = cleanValue(kv[2] ?? "");
+      const rawValue = kv[2] ?? "";
+      const value = cleanValue(rawValue);
       const keyLower = key.toLowerCase();
 
-      if (keyLower === "name") {
-        pendingEnvName = value;
-      } else if (keyLower === "value" && pendingEnvName) {
-        if (SECRET_KEY.test(pendingEnvName)) {
-          if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-            pushCred(pendingEnvName, value);
+      if (/^[|>][+-]?\d*\s*(#.*)?$/.test(value)) {
+        // Block scalar: the value is the indented body that follows.
+        // Read it; never fingerprint the "|" or ">" header itself.
+        const body: string[] = [];
+        for (let j = idx + 1; j < lines.length; j++) {
+          const bodyLine = (lines[j] ?? "").replace(/\r$/, "");
+          if (!bodyLine.trim()) {
+            body.push("");
+            continue;
           }
-        } else if (/(host|endpoint|addr|address|url|uri|dsn|broker|cluster)/i.test(pendingEnvName)) {
-          const hostMatch = value.match(
-            /^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+)?(?:\/.*)?$/,
-          );
-          if (hostMatch?.[1]) addEndpoint(endpoints, hostMatch[1]);
+          const bodyIndent = bodyLine.length - bodyLine.trimStart().length;
+          if (bodyIndent <= indent) break;
+          body.push(bodyLine.trim());
         }
-        pendingEnvName = null;
+        const joined = body.join("\n").trim();
+        if (!joined) {
+          addIssue(`block scalar value for ${key} is empty or unreadable; verify manually`);
+        } else if (keyLower === "value" && pendingEnvName) {
+          if (SECRET_KEY.test(pendingEnvName)) pushCred(pendingEnvName, joined);
+          else if (HOST_KEY.test(pendingEnvName)) {
+            const hostMatch = joined.match(
+              /^([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?)(?::\d+)?(?:\/.*)?$/,
+            );
+            if (hostMatch?.[1]) {
+              addEndpoint(endpoints, hostMatch[1], { allowSingleLabel: true });
+            }
+          }
+        } else {
+          processKv(key, joined);
+        }
+        if (keyLower !== "name") pendingEnvName = null;
       } else {
-        pendingEnvName = null;
-      }
-
-      if (SECRET_KEY.test(key) && value && !/^(true|false)$/i.test(value)) {
-        // A secret-like key whose value is itself a URL was handled above;
-        // fingerprint the whole value only when it is not a reference.
-        if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) pushCred(key, value);
-      }
-
-      if (/(host|endpoint|addr|address|url|uri|dsn|broker|cluster)/i.test(key)) {
-        const hostMatch = value.match(/^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+)?(?:\/.*)?$/);
-        if (hostMatch?.[1]) addEndpoint(endpoints, hostMatch[1]);
-        const ipMatch = value.match(/^(\d+\.\d+\.\d+\.\d+)(?::\d+)?$/);
-        if (ipMatch?.[1]) addEndpoint(endpoints, ipMatch[1]);
-      }
-
-      if (keyLower === "image" && value) images.push(value);
-      if (keyLower === "network_mode" && value.toLowerCase() === "host") hostNetwork = true;
-      if (keyLower === "hostnetwork" && value.toLowerCase() === "true") hostNetwork = true;
-      if (keyLower === "privileged" && value.toLowerCase() === "true") privileged = true;
-      if (keyLower === "type" && /^(loadbalancer|nodeport)$/i.test(value)) {
-        publicExposure.push(`kubernetes service type ${value}`);
-      }
-      if (keyLower === "hostport" && /^\d+$/.test(value)) {
-        publicExposure.push(`hostPort ${value}`);
-      }
-      if (/0\.0\.0\.0\/0/.test(value)) {
-        publicExposure.push("ingress open to 0.0.0.0/0");
-      }
-      if (/^(public|publicly_accessible|public_access)$/i.test(key) && value.toLowerCase() === "true") {
-        publicExposure.push(`${key} = true`);
+        if (keyLower === "name") {
+          pendingEnvName = value;
+        } else if (keyLower === "value" && pendingEnvName) {
+          if (SECRET_KEY.test(pendingEnvName)) {
+            if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+              pushCred(pendingEnvName, value);
+            }
+          } else if (HOST_KEY.test(pendingEnvName)) {
+            const hostMatch = value.match(
+              /^([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?)(?::\d+)?(?:\/.*)?$/,
+            );
+            if (hostMatch?.[1]) {
+              addEndpoint(endpoints, hostMatch[1], { allowSingleLabel: true });
+            }
+          }
+          pendingEnvName = null;
+        } else {
+          pendingEnvName = null;
+        }
+        processKv(key, rawValue);
       }
     }
 
@@ -363,25 +583,17 @@ function extract(text: string): Extracted {
       inPorts = false;
     }
     if (inPorts && trimmed.startsWith("-")) {
-      const spec = cleanValue(trimmed.slice(1).trim());
-      const parts = spec.split(":");
-      if (parts.length >= 2) {
-        const bind = parts.length >= 3 ? (parts[0] ?? "") : "";
-        if (bind === "127.0.0.1" || bind === "::1") {
-          // loopback-only publish is not public exposure
-        } else {
-          publicExposure.push(`published port ${spec.replace(/\/.*$/, "")}`);
-        }
-      }
+      recordPortSpec(trimmed.slice(1).trim());
     }
-    // Long-syntax compose ports and generic published fields.
-    const published = trimmed.match(/^published\s*:\s*"?(\d+)"?/);
+    // Long-syntax compose ports.
+    const published = trimmed.match(/^-?\s*published\s*:\s*"?(\d+)"?/);
     if (published?.[1]) publicExposure.push(`published port ${published[1]}`);
 
-    // Ingress hosts.
-    const ingressHost = trimmed.match(/^host\s*:\s*"?([a-zA-Z0-9.-]+)"?$/);
-    if (ingressHost?.[1] && ingressHost[1].includes(".")) {
-      publicExposure.push(`ingress host ${ingressHost[1].toLowerCase()}`);
+    // Ingress hosts, in both list ("- host:") and mapping ("host:") form.
+    const ingressHost = trimmed.match(/^-?\s*host\s*:\s*"?([a-zA-Z0-9._-]+)"?\s*$/);
+    if (ingressHost?.[1]) {
+      const host = ingressHost[1].toLowerCase().replace(/\.+$/, "");
+      if (host.includes(".")) publicExposure.push(`ingress host ${host}`);
     }
 
     // Sensitive-asset hints: labels only, never the value.
@@ -407,6 +619,7 @@ function extract(text: string): Extracted {
     privileged,
     sensitiveAssets,
     images: [...new Set(images)].sort(),
+    parseIssues: [...parseIssues].sort(),
   };
 }
 
@@ -543,7 +756,7 @@ function unparseableReason(file: string, text: string): string | null {
     }
     return null;
   }
-  if (lower.endsWith(".tf")) {
+  if (lower.endsWith(".tf") || lower.endsWith(".tfvars")) {
     let depth = 0;
     for (const ch of text) {
       if (ch === "{") depth++;
@@ -553,7 +766,7 @@ function unparseableReason(file: string, text: string): string | null {
     if (depth !== 0) return "unclosed block brace '{'";
     return null;
   }
-  if (/(^|\/)\.env/.test(lower)) {
+  if (/(^|\/)\.env/.test(lower) || lower.endsWith(".env")) {
     for (const line of text.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
@@ -572,20 +785,48 @@ function isScannable(fileName: string): boolean {
     lower.endsWith(".yml") ||
     lower.endsWith(".yaml") ||
     lower.endsWith(".tf") ||
+    lower.endsWith(".tfvars") ||
     lower === ".env" ||
-    lower.startsWith(".env.")
+    lower.startsWith(".env.") ||
+    lower.endsWith(".env")
   );
 }
 
-function walk(root: string, dir: string, out: string[]): void {
+function walk(
+  root: string,
+  dir: string,
+  out: string[],
+  unsupported: { file: string; reason: string }[],
+): void {
   const entries = fs
     .readdirSync(dir, { withFileTypes: true })
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      // Symlinks are not followed (they can point outside the root or
+      // loop), but a symlinked definition tree must never be a silent
+      // skip: report it so the gate cannot pass over it unseen.
+      if (SKIP_DIRS.has(entry.name)) continue;
+      let targetIsDir = false;
+      try {
+        targetIsDir = fs.statSync(full).isDirectory();
+      } catch {
+        targetIsDir = false;
+      }
+      if (targetIsDir || isScannable(entry.name)) {
+        unsupported.push({
+          file: path.relative(root, full).split(path.sep).join("/"),
+          reason:
+            "symlinked path is not followed; scan its target explicitly " +
+            "or replace the link with the real definitions",
+        });
+      }
+      continue;
+    }
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
-      walk(root, full, out);
+      walk(root, full, out, unsupported);
     } else if (entry.isFile() && isScannable(entry.name)) {
       out.push(full);
     }
@@ -598,7 +839,8 @@ export function scan(rootInput: string): ScanResult {
     throw new Error(`root is not a directory: ${rootInput}`);
   }
   const files: string[] = [];
-  walk(root, root, files);
+  const unsupported: { file: string; reason: string }[] = [];
+  walk(root, root, files, unsupported);
   const items: Item[] = [];
   const unparseable: { file: string; reason: string }[] = [];
 
@@ -614,7 +856,9 @@ export function scan(rootInput: string): ScanResult {
     let rawItems: RawItem[];
     if (lower.endsWith(".tf")) {
       rawItems = splitTerraform(text);
-    } else if (/(^|\/)\.env/.test(lower)) {
+    } else if (lower.endsWith(".tfvars")) {
+      rawItems = [{ name: path.basename(rel), kind: "terraform", text }];
+    } else if (/(^|\/)\.env/.test(lower) || lower.endsWith(".env")) {
       rawItems = [{ name: path.basename(rel), kind: "env-file", text }];
     } else {
       rawItems =
@@ -642,13 +886,15 @@ export function scan(rootInput: string): ScanResult {
         sensitiveAssets: [...extracted.sensitiveAssets].sort(),
         images: extracted.images,
         floatingImages: extracted.images.filter(floatingTag).sort(),
+        parseIssues: extracted.parseIssues,
       });
     }
   }
 
   items.sort((a, b) => a.id.localeCompare(b.id));
   unparseable.sort((a, b) => a.file.localeCompare(b.file));
-  return { root: rootInput, items, unparseable, filesScanned: files.length };
+  unsupported.sort((a, b) => a.file.localeCompare(b.file));
+  return { root: rootInput, items, unparseable, unsupported, filesScanned: files.length };
 }
 
 export function check(rootInput: string): CheckResult {
@@ -657,8 +903,24 @@ export function check(rootInput: string): CheckResult {
   const edges: Edge[] = [];
   const prod = scanned.items.filter((i) => i.environment === "prod");
   const nonProd = scanned.items.filter((i) => i.environment === "non-prod");
+  const unknown = scanned.items.filter((i) => i.environment === "unknown");
 
   const add = (finding: Finding) => findings.push(finding);
+
+  if (scanned.items.length === 0) {
+    // An empty scan is a mispointed root until proven otherwise. It must
+    // never pass CI green.
+    add({
+      severity: "review",
+      code: "EMPTY_TREE",
+      item: "(root)",
+      file: scanned.root,
+      message:
+        `no definition items found under root "${scanned.root}" ` +
+        `(${scanned.filesScanned} files scanned); check that --root points at the tree ` +
+        `holding your compose, Kubernetes, Terraform or .env definitions - an empty scan cannot pass`,
+    });
+  }
 
   for (const bad of scanned.unparseable) {
     add({
@@ -670,7 +932,34 @@ export function check(rootInput: string): CheckResult {
     });
   }
 
-  for (const item of nonProd) {
+  for (const bad of scanned.unsupported) {
+    add({
+      severity: "review",
+      code: "UNSUPPORTED_CONSTRUCT",
+      item: bad.file,
+      file: bad.file,
+      message: `unsupported construct (${bad.reason}); reachability cannot be verified for this path`,
+    });
+  }
+
+  for (const item of scanned.items) {
+    for (const issue of item.parseIssues) {
+      add({
+        severity: "review",
+        code: "UNSUPPORTED_CONSTRUCT",
+        item: item.id,
+        file: item.file,
+        message: `unsupported construct: ${issue}`,
+      });
+    }
+  }
+
+  // Non-prod and unknown items are judged by the same rules. Unknown is
+  // not a free pass: an item that cannot be classified but shares a
+  // credential or endpoint with prod, or is public with a credential or
+  // sensitive asset, is exactly the reach this gate exists to catch.
+  const evaluate = (item: Item) => {
+    const label = item.environment === "unknown" ? "unknown-environment" : "non-prod";
     let hasProdReach = false;
 
     for (const other of prod) {
@@ -691,7 +980,7 @@ export function check(rootInput: string): CheckResult {
             file: item.file,
             relatedItem: other.id,
             message:
-              `non-prod item shares a credential with prod item ${other.id} ` +
+              `${label} item shares a credential with prod item ${other.id} ` +
               `(key ${cred.key}, fingerprint ${cred.fingerprint}; value never printed)`,
           });
         }
@@ -706,7 +995,7 @@ export function check(rootInput: string): CheckResult {
             item: item.id,
             file: item.file,
             relatedItem: other.id,
-            message: `non-prod item references endpoint ${host}, which prod item ${other.id} also references`,
+            message: `${label} item references endpoint ${host}, which prod item ${other.id} also references`,
           });
         }
       }
@@ -720,7 +1009,7 @@ export function check(rootInput: string): CheckResult {
         item: item.id,
         file: item.file,
         message:
-          `non-prod item is publicly exposed (${item.publicExposure.join("; ")}) ` +
+          `${label} item is publicly exposed (${item.publicExposure.join("; ")}) ` +
           `and holds credential key(s) ${item.credentials.map((c) => c.key).join(", ")}`,
       });
     } else if (isPublic && item.sensitiveAssets.length > 0) {
@@ -730,7 +1019,7 @@ export function check(rootInput: string): CheckResult {
         item: item.id,
         file: item.file,
         message:
-          `non-prod item is publicly exposed (${item.publicExposure.join("; ")}) ` +
+          `${label} item is publicly exposed (${item.publicExposure.join("; ")}) ` +
           `and references sensitive asset(s): ${item.sensitiveAssets.join(", ")}`,
       });
     } else if (isPublic) {
@@ -739,7 +1028,7 @@ export function check(rootInput: string): CheckResult {
         code: "PUBLIC_EXPOSURE",
         item: item.id,
         file: item.file,
-        message: `non-prod item is publicly exposed (${item.publicExposure.join("; ")})`,
+        message: `${label} item is publicly exposed (${item.publicExposure.join("; ")})`,
       });
     }
 
@@ -750,7 +1039,7 @@ export function check(rootInput: string): CheckResult {
         item: item.id,
         file: item.file,
         message:
-          `non-prod item uses ${item.hostNetwork ? "host networking" : "privileged mode"} ` +
+          `${label} item uses ${item.hostNetwork ? "host networking" : "privileged mode"} ` +
           `and has a prod reachability edge (shared endpoint or credential)`,
       });
     } else if (item.hostNetwork || item.privileged) {
@@ -759,34 +1048,49 @@ export function check(rootInput: string): CheckResult {
         code: "HOST_NETWORK",
         item: item.id,
         file: item.file,
-        message: `non-prod item uses ${item.hostNetwork ? "host networking" : "privileged mode"}; no prod edge found in definitions, but the blast radius is host-wide`,
+        message: `${label} item uses ${item.hostNetwork ? "host networking" : "privileged mode"}; no prod edge found in definitions, but the blast radius is host-wide`,
       });
     }
 
-    for (const cred of item.credentials) {
-      if (cred.plaintext) {
+    if (item.environment === "non-prod") {
+      for (const cred of item.credentials) {
+        if (cred.plaintext) {
+          add({
+            severity: "review",
+            code: "PLAINTEXT_SECRET",
+            item: item.id,
+            file: item.file,
+            message: `plaintext secret-like value in non-prod definition (key ${cred.key}, fingerprint ${cred.fingerprint}; value never printed)`,
+          });
+        }
+      }
+      for (const image of item.floatingImages) {
         add({
           severity: "review",
-          code: "PLAINTEXT_SECRET",
+          code: "FLOATING_IMAGE_TAG",
           item: item.id,
           file: item.file,
-          message: `plaintext secret-like value in non-prod definition (key ${cred.key}, fingerprint ${cred.fingerprint}; value never printed)`,
+          message: `non-prod item uses floating image tag ${image}; pin an exact tag or digest`,
         });
       }
     }
-    for (const image of item.floatingImages) {
+  };
+
+  for (const item of nonProd) evaluate(item);
+  for (const item of unknown) {
+    evaluate(item);
+    if (item.classificationEvidence.some((e) => e.includes("conflicting"))) {
       add({
         severity: "review",
-        code: "FLOATING_IMAGE_TAG",
+        code: "UNKNOWN_ENV_CONFLICT",
         item: item.id,
         file: item.file,
-        message: `non-prod item uses floating image tag ${image}; pin an exact tag or digest`,
+        message:
+          `environment classification is unknown because prod and non-prod tokens conflict ` +
+          `(${item.classificationEvidence.join("; ")}); rename so reachability can be judged`,
       });
     }
-  }
-
-  for (const item of scanned.items) {
-    if (item.environment === "unknown" && item.credentials.length > 0) {
+    if (item.credentials.length > 0) {
       add({
         severity: "review",
         code: "UNKNOWN_ENV_WITH_CREDENTIAL",
@@ -836,7 +1140,7 @@ export function check(rootInput: string): CheckResult {
       items: scanned.items.length,
       prod: prod.length,
       nonProd: nonProd.length,
-      unknown: scanned.items.filter((i) => i.environment === "unknown").length,
+      unknown: unknown.length,
       filesScanned: scanned.filesScanned,
       deny,
       review,
@@ -872,8 +1176,10 @@ export function inventoryJson(scanned: ScanResult): Record<string, unknown> {
       sensitiveAssets: item.sensitiveAssets,
       images: item.images,
       floatingImages: item.floatingImages,
+      parseIssues: item.parseIssues,
     })),
     unparseable: scanned.unparseable,
+    unsupported: scanned.unsupported,
   };
 }
 

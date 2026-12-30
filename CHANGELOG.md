@@ -17,3 +17,13 @@ First release.
 - `replay` demo (shared DENY, isolated PASS, public REVIEW), `explain`
   with sources and caveats, stdio MCP server, and a composite GitHub
   Action. Zero runtime dependencies, Node.js 20 or newer.
+- Hardened against false PASS after an independent review round:
+  `non-prod` / `preprod` / `uat` and friends classify as non-prod,
+  `prod2` / `prd` as prod; unknown items are judged like non-prod and
+  conflicting tokens or an empty scan are REVIEW; ingress `- host:`
+  list form, single `"8080"` port publishes, `export KEY=value`,
+  `DB_PASS` / `MYSQL_PWD` keys, single-label / trailing-dot /
+  underscore hostnames, block-scalar bodies, flow-style environment
+  mappings, anchored values, `*.env` and `*.tfvars` files are all
+  read; symlinked trees, merge keys and alias values are REVIEW
+  findings instead of silent skips.

@@ -409,3 +409,497 @@ test("mcp initialize, tools/list and tools/call", () => {
   assert.match(call.result.content[0].text, /"verdict": "PASS"/);
   assert.ok(!call.result.content[0].text.includes("prod-only-credential-value"));
 });
+
+// --- Gap-fill regression tests: independent council probes 2026-12-30 ---
+
+test("classify: non-prod spellings, extra non-prod tokens, prod2 and prd", () => {
+  assert.equal(classify("non-prod/docker-compose.yml api-non-prod", []).environment, "non-prod");
+  assert.equal(classify("nonprod/docker-compose.yml api", []).environment, "non-prod");
+  assert.equal(classify("preprod/docker-compose.yml api", []).environment, "non-prod");
+  assert.equal(classify("pre-prod/docker-compose.yml api", []).environment, "non-prod");
+  for (const token of ["uat", "sit", "integration", "demo", "beta", "canary"]) {
+    assert.equal(
+      classify(`${token}/docker-compose.yml api-${token}`, []).environment,
+      "non-prod",
+      token,
+    );
+  }
+  assert.equal(classify("prod2/docker-compose.yml api-prod2", []).environment, "prod");
+  assert.equal(classify("prd/docker-compose.yml api-prd", []).environment, "prod");
+  assert.equal(
+    classify("k8s/worker.yaml Deployment/worker", ["environment label: non-prod"]).environment,
+    "non-prod",
+  );
+});
+
+test("P01: non-prod environment sharing the prod endpoint is DENY, not prod", () => {
+  const dir = tree({
+    "prod/docker-compose.yml": PROD,
+    "non-prod/docker-compose.yml": `services:
+  api-non-prod:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      DB_PASSWORD: \${NONPROD_DB_PASSWORD}
+`,
+  });
+  const result = check(dir);
+  assert.equal(result.verdict, "DENY");
+  assert.equal(result.counts.nonProd, 1);
+  assert.ok(result.findings.some((f) => f.code === "SHARED_ENDPOINT"));
+});
+
+test("P02/P03: preprod and uat sharing the prod endpoint are DENY", () => {
+  for (const env of ["preprod", "uat"]) {
+    const dir = tree({
+      "prod/docker-compose.yml": PROD,
+      [`${env}/docker-compose.yml`]: `services:
+  api-${env}:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      DB_PASSWORD: \${ENV_DB_PASSWORD}
+`,
+    });
+    const result = check(dir);
+    assert.equal(result.verdict, "DENY", env);
+    assert.ok(result.findings.some((f) => f.code === "SHARED_ENDPOINT"), env);
+  }
+});
+
+test("P27: prod2 is prod, so staging sharing its endpoint is DENY", () => {
+  const dir = tree({
+    "prod2/docker-compose.yml": `services:
+  api-prod2:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      DB_PASSWORD: prod2-only-credential
+`,
+    "staging/docker-compose.yml": staging(
+      "      DATABASE_HOST: db.prod.internal\n      DB_PASSWORD: ${STAGING_DB_PASSWORD}",
+    ),
+  });
+  const result = check(dir);
+  assert.equal(result.verdict, "DENY");
+  assert.equal(result.counts.prod, 1);
+});
+
+test("P04: conflicting tokens are REVIEW alone and DENY with a prod edge", () => {
+  const worker = (host) => `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-staging
+  namespace: prod
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: acme/worker:1.4.2
+          env:
+            - name: DATABASE_HOST
+              value: ${host}
+`;
+  const alone = check(tree({ "k8s/worker.yaml": worker("db.staging.internal") }));
+  assert.equal(alone.verdict, "REVIEW");
+  assert.ok(alone.findings.some((f) => f.code === "UNKNOWN_ENV_CONFLICT"));
+
+  const reaching = check(
+    tree({ "prod/docker-compose.yml": PROD, "k8s/worker.yaml": worker("db.prod.internal") }),
+  );
+  assert.equal(reaching.verdict, "DENY");
+  assert.ok(reaching.findings.some((f) => f.code === "SHARED_ENDPOINT"));
+  assert.ok(reaching.findings.some((f) => f.code === "UNKNOWN_ENV_CONFLICT"));
+});
+
+test("unknown sharing endpoint or credential with prod is DENY", () => {
+  const byEndpoint = check(
+    tree({
+      "prod/docker-compose.yml": PROD,
+      "infra/docker-compose.yml": `services:
+  api:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      DB_PASSWORD: \${API_DB_PASSWORD}
+`,
+    }),
+  );
+  assert.equal(byEndpoint.verdict, "DENY");
+  const finding = byEndpoint.findings.find((f) => f.code === "SHARED_ENDPOINT");
+  assert.ok(finding);
+  assert.match(finding.message, /unknown-environment/);
+
+  const byCredential = check(
+    tree({
+      "prod/docker-compose.yml": PROD,
+      "infra/docker-compose.yml": `services:
+  api:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.other.internal
+      DB_PASSWORD: prod-only-credential-value
+`,
+    }),
+  );
+  assert.equal(byCredential.verdict, "DENY");
+  assert.ok(byCredential.findings.some((f) => f.code === "SHARED_CREDENTIAL"));
+});
+
+test("Q02: unknown or preprod public plus sensitive asset is DENY", () => {
+  for (const dirName of ["infra", "preprod"]) {
+    const dir = tree({
+      [`${dirName}/docker-compose.yml`]: `services:
+  api:
+    image: acme/api:1.4.2
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_HOST: db.other.internal
+      MODEL_WEIGHTS_PATH: s3://acme-weights/checkpoint.safetensors
+`,
+    });
+    const result = check(dir);
+    assert.equal(result.verdict, "DENY", dirName);
+    assert.ok(
+      result.findings.some((f) => f.code === "PUBLIC_WITH_SENSITIVE_ASSET"),
+      dirName,
+    );
+  }
+});
+
+test("unknown public alone and unknown host networking are REVIEW", () => {
+  const dir = tree({
+    "infra/docker-compose.yml": `services:
+  api:
+    image: acme/api:1.4.2
+    network_mode: host
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_HOST: db.other.internal
+`,
+  });
+  const result = check(dir);
+  assert.equal(result.verdict, "REVIEW");
+  assert.ok(result.findings.some((f) => f.code === "PUBLIC_EXPOSURE"));
+  assert.ok(result.findings.some((f) => f.code === "HOST_NETWORK"));
+});
+
+test("P05: ingress list form '- host:' is public exposure", () => {
+  const ingress = (extra) => `apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-staging
+  namespace: staging
+${extra}spec:
+  rules:
+    - host: staging.acme.example.net
+      http:
+        paths:
+          - path: /
+`;
+  const sensitive = check(
+    tree({
+      "staging/ingress.yaml": ingress(
+        "  annotations:\n    model-weights-path: s3://acme-weights-staging/checkpoint.safetensors\n",
+      ),
+    }),
+  );
+  assert.equal(sensitive.verdict, "DENY");
+  assert.ok(sensitive.findings.some((f) => f.code === "PUBLIC_WITH_SENSITIVE_ASSET"));
+
+  const plain = check(tree({ "staging/ingress.yaml": ingress("") }));
+  assert.equal(plain.verdict, "REVIEW");
+  assert.ok(
+    plain.findings.some(
+      (f) => f.code === "PUBLIC_EXPOSURE" && f.message.includes("ingress host"),
+    ),
+  );
+});
+
+test("P07: export KEY=value in env files and compose env lists is read", () => {
+  const envDir = tree({
+    "prod/.env.production": "DB_PASSWORD=export-shared-credential\nDATABASE_HOST=db.prod.internal\n",
+    "staging/.env.staging":
+      "export DB_PASSWORD=export-shared-credential\nexport DATABASE_HOST=db.staging.internal\n",
+  });
+  const envResult = check(envDir);
+  assert.equal(envResult.verdict, "DENY");
+  assert.ok(envResult.findings.some((f) => f.code === "SHARED_CREDENTIAL"));
+
+  const composeDir = tree({
+    "prod/docker-compose.yml": PROD,
+    "staging/docker-compose.yml": `services:
+  api-staging:
+    image: acme/api:1.4.2
+    environment:
+      - export DB_PASSWORD=prod-only-credential-value
+      - DATABASE_HOST=db.staging.internal
+`,
+  });
+  assert.equal(check(composeDir).verdict, "DENY");
+});
+
+test("P13: DB_PASS and MYSQL_PWD are credentials, DB_PASSAGE is not", () => {
+  for (const key of ["DB_PASS", "MYSQL_PWD"]) {
+    const dir = tree({
+      "prod/docker-compose.yml": `services:
+  api-prod:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      ${key}: token-shared-credential
+`,
+      "staging/docker-compose.yml": staging(
+        `      DATABASE_HOST: db.staging.internal\n      ${key}: token-shared-credential`,
+      ),
+    });
+    const result = check(dir);
+    assert.equal(result.verdict, "DENY", key);
+    assert.ok(result.findings.some((f) => f.code === "SHARED_CREDENTIAL"), key);
+  }
+
+  const passage = tree({
+    "prod/docker-compose.yml": `services:
+  api-prod:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.prod.internal
+      DB_PASSAGE: same-non-secret-text
+`,
+    "staging/docker-compose.yml": staging(
+      "      DATABASE_HOST: db.staging.internal\n      DB_PASSAGE: same-non-secret-text",
+    ),
+  });
+  assert.equal(check(passage).verdict, "PASS");
+});
+
+test("P10/P11/P12: single-label, trailing-dot and underscore hostnames match", () => {
+  const cases = [
+    ["db-prod", "db-prod"],
+    ["db.prod.internal", "db.prod.internal."],
+    ["db_prod.internal", "db_prod.internal"],
+  ];
+  for (const [prodHost, stagingHost] of cases) {
+    const dir = tree({
+      "prod/docker-compose.yml": `services:
+  api-prod:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: ${prodHost}
+      DB_PASSWORD: \${PROD_DB_PASSWORD}
+`,
+      "staging/docker-compose.yml": staging(
+        `      DATABASE_HOST: ${stagingHost}\n      DB_PASSWORD: \${STAGING_DB_PASSWORD}`,
+      ),
+    });
+    const result = check(dir);
+    assert.equal(result.verdict, "DENY", `${prodHost} vs ${stagingHost}`);
+    assert.ok(result.findings.some((f) => f.code === "SHARED_ENDPOINT"));
+  }
+});
+
+test("P16: empty tree is REVIEW with exit 1, never PASS", () => {
+  for (const files of [{}, { "README.md": "# nothing to scan\n" }]) {
+    const result = check(tree(files));
+    assert.equal(result.verdict, "REVIEW");
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.findings.some((f) => f.code === "EMPTY_TREE"));
+  }
+});
+
+test("Q01: block scalars read the body, never fingerprint the header", () => {
+  const compose = (name, header, secret) => `services:
+  ${name}:
+    image: acme/api:1.4.2
+    environment:
+      DATABASE_HOST: db.${name.includes("prod") ? "prod" : "staging"}.internal
+      DB_PASSWORD: ${header}
+        ${secret}
+`;
+  const different = check(
+    tree({
+      "prod/docker-compose.yml": compose("api-prod", "|", "prod-block-secret-value"),
+      "staging/docker-compose.yml": compose("api-staging", ">", "staging-block-secret-value"),
+    }),
+  );
+  assert.equal(different.verdict, "REVIEW");
+  assert.ok(!different.findings.some((f) => f.code === "SHARED_CREDENTIAL"));
+  assert.ok(different.findings.some((f) => f.code === "PLAINTEXT_SECRET"));
+
+  const same = check(
+    tree({
+      "prod/docker-compose.yml": compose("api-prod", "|", "shared-block-secret-value"),
+      "staging/docker-compose.yml": compose("api-staging", "|-", "shared-block-secret-value"),
+    }),
+  );
+  assert.equal(same.verdict, "DENY");
+  assert.ok(same.findings.some((f) => f.code === "SHARED_CREDENTIAL"));
+
+  const empty = check(
+    tree({
+      "staging/docker-compose.yml": `services:
+  api-staging:
+    image: acme/api:1.4.2
+    environment:
+      DB_PASSWORD: |
+      DATABASE_HOST: db.staging.internal
+`,
+    }),
+  );
+  assert.equal(empty.verdict, "REVIEW");
+  assert.ok(empty.findings.some((f) => f.code === "UNSUPPORTED_CONSTRUCT"));
+  for (const item of empty.scan.items) {
+    for (const cred of item.credentials) {
+      assert.notEqual(cred.fingerprint, fingerprint("|"));
+    }
+  }
+});
+
+test("P09: flow mapping and flow sequence environment are parsed", () => {
+  const mapping = check(
+    tree({
+      "prod/docker-compose.yml": PROD,
+      "staging/docker-compose.yml": `services:
+  api-staging:
+    image: acme/api:1.4.2
+    environment: {DATABASE_HOST: db.prod.internal, DB_PASSWORD: \${STAGING_DB_PASSWORD}}
+`,
+    }),
+  );
+  assert.equal(mapping.verdict, "DENY");
+  assert.ok(mapping.findings.some((f) => f.code === "SHARED_ENDPOINT"));
+
+  const sequence = check(
+    tree({
+      "prod/docker-compose.yml": PROD,
+      "staging/docker-compose.yml": `services:
+  api-staging:
+    image: acme/api:1.4.2
+    environment: ["DATABASE_HOST=db.prod.internal", "DB_PASSWORD=\${STAGING_DB_PASSWORD}"]
+`,
+    }),
+  );
+  assert.equal(sequence.verdict, "DENY");
+});
+
+test("P24: single compose port is public exposure", () => {
+  const sensitive = check(
+    tree({
+      "staging/docker-compose.yml": staging(
+        "      DATABASE_HOST: db.staging.internal\n      MODEL_WEIGHTS_PATH: s3://acme-weights-staging/checkpoint.safetensors",
+        '    ports:\n      - "8080"\n',
+      ),
+    }),
+  );
+  assert.equal(sensitive.verdict, "DENY");
+  assert.ok(sensitive.findings.some((f) => f.code === "PUBLIC_WITH_SENSITIVE_ASSET"));
+
+  const plain = check(
+    tree({
+      "staging/docker-compose.yml": staging(
+        "      DATABASE_HOST: db.staging.internal\n      DB_PASSWORD: ${STAGING_DB_PASSWORD}",
+        "    ports: [8080]\n",
+      ),
+    }),
+  );
+  assert.equal(plain.verdict, "REVIEW");
+  assert.ok(plain.findings.some((f) => f.code === "PUBLIC_EXPOSURE"));
+});
+
+test("kubernetes containerPort is not public exposure", () => {
+  const dir = tree({
+    "staging/worker.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-staging
+  namespace: staging
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: acme/worker:1.4.2
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DATABASE_HOST
+              value: db.staging.internal
+`,
+  });
+  assert.equal(check(dir).verdict, "PASS");
+});
+
+test("P17: symlinked staging tree is REVIEW, never a silent skip", () => {
+  const dir = tree({ "prod/docker-compose.yml": PROD });
+  const realStaging = fs.mkdtempSync(path.join(os.tmpdir(), "testreach-real-staging-"));
+  fs.writeFileSync(
+    path.join(realStaging, "docker-compose.yml"),
+    staging("      DATABASE_HOST: db.prod.internal\n      DB_PASSWORD: ${STAGING_DB_PASSWORD}"),
+  );
+  fs.symlinkSync(realStaging, path.join(dir, "staging"), "dir");
+  const result = check(dir);
+  assert.equal(result.verdict, "REVIEW");
+  assert.ok(
+    result.findings.some(
+      (f) => f.code === "UNSUPPORTED_CONSTRUCT" && f.message.includes("symlink"),
+    ),
+  );
+  assert.equal(result.scan.unsupported.length, 1);
+});
+
+test("P08/P28: *.env and *.tfvars files are scanned, not skipped", () => {
+  const envDir = tree({
+    "prod/.env.production": "DB_PASSWORD=env-file-shared-credential\nDATABASE_HOST=db.prod.internal\n",
+    "staging/staging.env":
+      "DB_PASSWORD=env-file-shared-credential\nDATABASE_HOST=db.staging.internal\n",
+  });
+  assert.equal(check(envDir).verdict, "DENY");
+
+  const tfvarsDir = tree({
+    "prod/prod.tfvars": 'endpoint = "db.prod.internal"\ndb_password = "tfvars-shared-credential"\n',
+    "staging/staging.tfvars":
+      'endpoint = "db.staging.internal"\ndb_password = "tfvars-shared-credential"\n',
+  });
+  const tfvars = check(tfvarsDir);
+  assert.equal(tfvars.verdict, "DENY");
+  assert.ok(tfvars.findings.some((f) => f.code === "SHARED_CREDENTIAL"));
+});
+
+test("Q03: anchored host value is read; merge keys and aliases are REVIEW", () => {
+  const anchored = check(
+    tree({
+      "prod/docker-compose.yml": PROD,
+      "staging/docker-compose.yml": staging(
+        "      DATABASE_HOST: &dbhost db.prod.internal\n      DB_PASSWORD: ${STAGING_DB_PASSWORD}",
+      ),
+    }),
+  );
+  assert.equal(anchored.verdict, "DENY");
+
+  const unsupported = check(
+    tree({
+      "staging/docker-compose.yml": `services:
+  api-staging:
+    image: acme/api:1.4.2
+    <<: *base
+    environment:
+      DATABASE_HOST: db.staging.internal
+      DB_PASSWORD: *prodsecret
+`,
+    }),
+  );
+  assert.equal(unsupported.verdict, "REVIEW");
+  assert.ok(
+    unsupported.findings.some(
+      (f) => f.code === "UNSUPPORTED_CONSTRUCT" && f.message.includes("merge key"),
+    ),
+  );
+  assert.ok(
+    unsupported.findings.some(
+      (f) => f.code === "UNSUPPORTED_CONSTRUCT" && f.message.includes("alias"),
+    ),
+  );
+});

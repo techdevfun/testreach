@@ -96,15 +96,16 @@ testreach check --root . [--json] [--out receipt.json]
 
 | Verdict | Rule |
 |---|---|
-| DENY | Non-prod item shares a credential fingerprint with a prod item |
-| DENY | Non-prod item references an endpoint host a prod item also references |
-| DENY | Non-prod item is publicly exposed and holds a credential or a sensitive-asset hint (model weights, checkpoint, dataset, bucket) |
-| DENY | Non-prod item uses host networking or privileged mode and has a prod edge |
-| REVIEW | Non-prod public exposure on its own |
+| DENY | Non-prod or unknown-environment item shares a credential fingerprint with a prod item |
+| DENY | Non-prod or unknown-environment item references an endpoint host a prod item also references |
+| DENY | Non-prod or unknown-environment item is publicly exposed and holds a credential or a sensitive-asset hint (model weights, checkpoint, dataset, bucket) |
+| DENY | Non-prod or unknown-environment item uses host networking or privileged mode and has a prod edge |
+| REVIEW | Public exposure on its own, in non-prod or unknown |
 | REVIEW | Plaintext secret-like value in a non-prod definition (key name only) |
 | REVIEW | Floating image tag (`latest` or untagged) in non-prod |
-| REVIEW | Unknown environment classification for an item holding credentials |
-| REVIEW | Unparseable definition file |
+| REVIEW | Unknown environment classification for an item holding credentials, or conflicting prod/non-prod tokens |
+| REVIEW | Unparseable definition file, or an unsupported construct (symlinked tree, YAML merge key or alias value, unreadable block scalar) |
+| REVIEW | Empty scan: no definition items found under `--root`, so the root is probably wrong |
 
 A prod item with no non-prod counterpart is not a finding: absence is not reachability. The receipt JSON carries per-item verdicts, findings, counts and graph edges. It contains no file contents and no secret values.
 
@@ -153,9 +154,9 @@ Outputs: `verdict` (PASS, REVIEW or DENY) and `findings` (count). The step exits
 
 ## How classification works
 
-Each service or resource is classified from name and path tokens, Kubernetes namespace, and environment labels: `prod` / `production` / `live` versus `test` / `testing` / `staging` / `stage` / `dev` / `qa` / `sandbox` / `preview`. Conflicting tokens, or no token at all, classify as unknown - and an unknown item holding credentials is a REVIEW finding, because reachability cannot be judged for it. The evidence is printed per item so a wrong classification is easy to spot and fix by renaming.
+Each service or resource is classified from name and path tokens, Kubernetes namespace, and environment labels: `prod` / `production` / `live` / `prd` (numbered variants such as `prod2` count too) versus `test` / `testing` / `staging` / `stage` / `dev` / `qa` / `sandbox` / `preview` / `non-prod` / `nonprod` / `preprod` / `uat` / `sit` / `integration` / `demo` / `beta` / `canary`. Conflicting tokens, or no token at all, classify as unknown. Unknown is not a free pass: unknown items are judged by the same reachability rules as non-prod, conflicting tokens are a REVIEW finding, and an unknown item holding credentials is REVIEW. The evidence is printed per item so a wrong classification is easy to spot and fix by renaming.
 
-Inputs scanned under `--root`: docker-compose YAML (per service), Kubernetes YAML (multi-doc, per object), Terraform `.tf` files (subset parser, per block) and `.env*` files. Extracted per item: endpoint hostnames, credential fingerprints, public exposure (published ports, ingress hosts, LoadBalancer/NodePort, hostPort, `0.0.0.0/0`), host networking and privileged flags, sensitive-asset hints, and image tags. Loopback-only port publishes (`127.0.0.1:8080:8080`) are not public exposure. Credential references such as `${STAGING_DB_PASSWORD}` or `secretKeyRef` are not plaintext and are never fingerprinted.
+Inputs scanned under `--root`: docker-compose YAML (per service), Kubernetes YAML (multi-doc, per object), Terraform `.tf` files (subset parser, per block), `.tfvars` files, and `.env*` / `*.env` files. Extracted per item: endpoint hostnames (including single-label service names from explicit host keys, trailing-dot FQDNs and underscore labels), credential fingerprints (including `export KEY=value`, `DB_PASS` / `MYSQL_PWD` style keys, block-scalar values and flow-style `environment: {...}` mappings), public exposure (published ports including a single `"8080"` ephemeral publish, ingress hosts in `- host:` list form, LoadBalancer/NodePort, hostPort, `0.0.0.0/0`), host networking and privileged flags, sensitive-asset hints, and image tags. Loopback-only port publishes (`127.0.0.1:8080:8080`) are not public exposure. Credential references such as `${STAGING_DB_PASSWORD}` or `secretKeyRef` are not plaintext and are never fingerprinted. Symlinked definition trees are not followed; they are reported as REVIEW instead of being silently skipped, and an empty scan is REVIEW, never PASS.
 
 ## How it compares
 
@@ -169,7 +170,7 @@ testreach is narrower than all of them on purpose: one question, answered determ
 
 Definitions are not reality. testreach sees compose, Kubernetes, Terraform and .env definitions in the scanned tree, not cloud IAM, VPC peering, security groups defined outside the tree, or runtime state. A PASS means no reachability edge was found in those definitions, not that staging cannot reach prod.
 
-Credential fingerprinting detects identical values, not equivalent access granted through different credentials. Endpoint matching is hostname-based; aliases, CNAMEs and bare IPs can hide sharing, and two different hostnames can resolve to the same database. Classification is token-based, so a badly named environment can land in unknown. testreach does not verify egress policy or logging in the live cloud, never executes scanned code, and makes no network calls. It cannot say anything about the December 2026 Google incident beyond the public disclosure.
+Credential fingerprinting detects identical values, not equivalent access granted through different credentials; a shared reference name (`secretKeyRef`, the same `${VAR}` on both sides) is not compared. Endpoint matching is hostname-based; aliases, CNAMEs and bare IPs can hide sharing, and two different hostnames can resolve to the same database. Classification is token-based, so a badly named environment can land in unknown - which is why unknown items are still judged and reported rather than ignored. YAML merge keys and alias values are not evaluated; they surface as REVIEW findings (a value written after an anchor, `&name value`, is read). Helm templating and Terraform variables are not evaluated. testreach does not verify egress policy or logging in the live cloud, never executes scanned code, and makes no network calls. It cannot say anything about the December 2026 Google incident beyond the public disclosure.
 
 ## Security note
 

@@ -28,30 +28,38 @@ networking - and which of those hold sensitive assets?`;
 const REACH = `How testreach judges reachability
 
 testreach scans definitions already in the repo - docker-compose YAML,
-Kubernetes YAML (multi-doc), Terraform .tf files (subset parser) and
-.env files - and classifies each service or resource as prod, non-prod
-or unknown from name/path tokens (prod/production/live versus
-test/testing/staging/stage/dev/qa/sandbox/preview), namespace and
-environment labels. Classification evidence is reported per item.
+Kubernetes YAML (multi-doc), Terraform .tf and .tfvars files (subset
+parser) and .env files - and classifies each service or resource as
+prod, non-prod or unknown from name/path tokens (prod/production/live/
+prd and numbered variants such as prod2, versus test/testing/staging/
+stage/dev/qa/sandbox/preview/non-prod/preprod/uat/sit/integration/
+demo/beta/canary), namespace and environment labels. Classification
+evidence is reported per item. Unknown items are judged by the same
+rules as non-prod; unknown is never a silent pass.
 
 DENY (exit 2):
-- a non-prod item shares a credential fingerprint with a prod item
-  (values are SHA-256 fingerprinted and truncated; the value itself is
-  never printed, logged or receipted);
-- a non-prod item references an endpoint host that a prod item also
-  references (a shared database or object endpoint);
-- a non-prod item is publicly exposed and holds a credential or a
-  sensitive-asset hint (model weights, checkpoint, dataset, bucket);
-- a non-prod item uses host networking or privileged mode and has a
-  prod edge (shared endpoint or credential).
+- a non-prod or unknown item shares a credential fingerprint with a
+  prod item (values are SHA-256 fingerprinted and truncated; the value
+  itself is never printed, logged or receipted);
+- a non-prod or unknown item references an endpoint host that a prod
+  item also references (a shared database or object endpoint);
+- a non-prod or unknown item is publicly exposed and holds a
+  credential or a sensitive-asset hint (model weights, checkpoint,
+  dataset, bucket);
+- a non-prod or unknown item uses host networking or privileged mode
+  and has a prod edge (shared endpoint or credential).
 
 REVIEW (exit 1):
-- non-prod public exposure on its own;
+- public exposure on its own, in non-prod or unknown;
 - a plaintext secret-like value in a non-prod definition (key name and
   truncated fingerprint only);
 - a floating image tag (latest or untagged) in non-prod;
-- unknown environment classification for an item holding credentials;
-- an unparseable definition file - a finding, never a silent skip.
+- unknown environment classification for an item holding credentials,
+  or conflicting prod/non-prod tokens;
+- an unparseable definition file or an unsupported construct
+  (symlinked tree, YAML merge key or alias value, unreadable block
+  scalar) - a finding, never a silent skip;
+- an empty scan with no definition items under the root.
 
 PASS (exit 0) means no reachability edge was found in the scanned
 definitions. A prod item with no non-prod counterpart is not a finding:

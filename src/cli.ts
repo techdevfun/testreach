@@ -125,6 +125,14 @@ function main(argv: string[]): number {
     for (const bad of scanned.unparseable) {
       console.log(`  unparseable ${bad.file}: ${bad.reason}`);
     }
+    for (const bad of scanned.unsupported) {
+      console.log(`  unsupported ${bad.file}: ${bad.reason}`);
+    }
+    if (scanned.items.length === 0) {
+      console.log(
+        "  no definition items found; check that --root points at the definitions tree",
+      );
+    }
     return 0;
   }
 
