@@ -1,0 +1,8 @@
+services:
+  api-staging:
+    image: registry.internal.example/acme/api:1.4.2
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      DATABASE_HOST: db.staging.internal
+      DB_PASSWORD: ${STAGING_DB_PASSWORD}

@@ -1,0 +1,24 @@
+$ testreach replay
+testreach replay: can staging reach prod? Three real checks on a synthetic tree.
+
+1. Staging shares the prod DB host and the prod credential.
+   check verdict: DENY (exit 2)
+   - [SHARED_CREDENTIAL] non-prod item shares a credential with prod item prod/docker-compose.yml#api-prod (key postgres url password, fingerprint sha256:9b73f425fed3; value never printed)
+   - [SHARED_ENDPOINT] non-prod item references endpoint db.prod.internal, which prod item prod/docker-compose.yml#api-prod also references
+   - [PLAINTEXT_SECRET] plaintext secret-like value in non-prod definition (key postgres url password, fingerprint sha256:9b73f425fed3; value never printed)
+
+2. Staging repointed to its own DB, its own credential by reference, loopback-only port.
+   check verdict: PASS (exit 0)
+   - no reachability edge found in the definitions
+
+3. Same isolated staging, but the port is published publicly.
+   check verdict: REVIEW (exit 1)
+   - [PUBLIC_EXPOSURE] non-prod item is publicly exposed (published port 8080:8080)
+
+Shared host plus shared credential is a path into prod, whatever the
+environment is called. Gate it in CI before it ships.
+
+$ testreach check --root examples
+testreach check: PASS (4 items: 2 prod, 2 non-prod, 0 unknown; 0 deny, 0 review, 0 prod edges)
+  no reachability edge found in the scanned definitions
+exit code: 0

@@ -1,0 +1,6 @@
+services:
+  api-prod:
+    image: registry.internal.example/acme/api:1.4.2
+    environment:
+      DATABASE_URL: postgres://app:${PROD_DB_PASSWORD}@db.prod.internal:5432/app
+      MODEL_WEIGHTS_PATH: s3://acme-model-weights-prod/hydrogen/checkpoint.safetensors

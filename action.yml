@@ -1,0 +1,59 @@
+name: "testreach"
+description: "Fail CI when a staging or test definition can reach prod: shared credential fingerprints, shared endpoint hosts, public exposure with credentials, host networking with a prod edge."
+author: "TECHDEV"
+branding:
+  icon: "share-2"
+  color: "red"
+inputs:
+  root:
+    description: "Tree root holding compose, Kubernetes, Terraform and .env definitions, relative to the workspace (or absolute)"
+    required: false
+    default: "."
+outputs:
+  verdict:
+    description: "Overall verdict: PASS, REVIEW or DENY"
+    value: ${{ steps.check.outputs.verdict }}
+  findings:
+    description: "Number of findings behind the verdict"
+    value: ${{ steps.check.outputs.findings }}
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+    - name: Build testreach from the action checkout if needed
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f dist/cli.js ]; then
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+          fi
+          npm run build
+        fi
+    - name: Check whether non-prod definitions can reach prod
+      id: check
+      shell: bash
+      env:
+        INPUT_ROOT: ${{ inputs.root }}
+      run: |
+        case "$INPUT_ROOT" in
+          /*) root="$INPUT_ROOT" ;;
+          *) root="$GITHUB_WORKSPACE/$INPUT_ROOT" ;;
+        esac
+        set +e
+        node "$GITHUB_ACTION_PATH/dist/cli.js" check --root "$root" --json > "$RUNNER_TEMP/testreach-receipt.json"
+        code=$?
+        set -e
+        read -r verdict findings <<EOF2
+        $(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(r.verdict,r.counts.findings)}catch{console.log("ERROR 0")}' "$RUNNER_TEMP/testreach-receipt.json")
+        EOF2
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        echo "findings=$findings" >> "$GITHUB_OUTPUT"
+        node "$GITHUB_ACTION_PATH/dist/cli.js" check --root "$root" || true
+        echo "testreach verdict: $verdict ($findings findings)" >> "$GITHUB_STEP_SUMMARY"
+        exit $code
